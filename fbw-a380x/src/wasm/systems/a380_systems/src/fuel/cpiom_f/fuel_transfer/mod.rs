@@ -1,10 +1,11 @@
 mod cg_transfer;
+mod load_alleviation_transfer;
 mod main_transfer;
 
 use super::FuelQuantityProvider;
 use crate::fuel::cpiom_f::{TransferGalleryConnections, TransferGalleryTankConnections};
 use std::time::Duration;
-use uom::si::f64::{Mass, Ratio};
+use uom::si::f64::{Length, Mass, Ratio};
 
 trait FuelTransfer {
     fn set_gallery_modes(
@@ -21,6 +22,7 @@ pub(super) struct FuelTransferApplication {
 
     main_transfer: main_transfer::MainTransfer,
     cg_transfer: cg_transfer::CGTransfer,
+    load_alleviation_transfer: load_alleviation_transfer::LoadAlleviationTransfer,
 }
 impl FuelTransferApplication {
     pub(super) fn new() -> Self {
@@ -38,6 +40,9 @@ impl FuelTransferApplication {
         gross_weight: Option<Mass>,
         gross_cg: Option<Ratio>,
         remaining_flight_time: Option<Duration>,
+        in_flight: bool,
+        trim_tank_feed_isolated: bool,
+        altitude: Option<Length>,
     ) {
         if total_fuel_on_board.is_none() {
             // Only manual transfers are available
@@ -46,6 +51,14 @@ impl FuelTransferApplication {
             return;
         };
 
+        self.load_alleviation_transfer.update(
+            tank_quantities,
+            total_fuel_on_board,
+            remaining_flight_time,
+            in_flight,
+            trim_tank_feed_isolated,
+            altitude,
+        );
         self.cg_transfer.update(gross_weight, gross_cg);
 
         self.main_transfer
@@ -53,6 +66,8 @@ impl FuelTransferApplication {
 
         let mut gallery_connections = TransferGalleryTankConnections::default();
 
+        self.load_alleviation_transfer
+            .set_gallery_modes(&mut gallery_connections, tank_quantities);
         self.cg_transfer
             .set_gallery_modes(&mut gallery_connections, tank_quantities);
         self.main_transfer

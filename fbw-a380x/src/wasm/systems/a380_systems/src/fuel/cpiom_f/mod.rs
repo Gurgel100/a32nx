@@ -1039,6 +1039,9 @@ impl A380FuelQuantityManagementSystem {
                 self.fuel_measuring_application.total_aircraft_weight(),
                 self.fuel_measuring_application.center_of_gravity(),
                 self.fms_remaining_time.copied(),
+                is_on_ground,
+                false, // TODO: connect to real signal
+                None,  // TODO: connect to real signal
             );
         } else {
             self.fuel_transfer_application.reset();
