@@ -7,6 +7,7 @@ pub mod consumption;
 mod emergency_generator;
 mod engine_generator;
 mod external_power_source;
+mod identifiers;
 mod ram_air_turbine;
 mod static_inverter;
 mod transformer_rectifier;
@@ -39,6 +40,7 @@ pub use engine_generator::{
     INTEGRATED_DRIVE_GENERATOR_STABILIZATION_TIME,
 };
 pub use external_power_source::ExternalPowerSource;
+pub use identifiers::ElectricalIdentifierProvider;
 use rustc_hash::{FxHashMap, FxHashSet};
 pub use static_inverter::StaticInverter;
 pub use transformer_rectifier::TransformerRectifier;
@@ -360,16 +362,14 @@ pub trait ElectricalElementIdentifierProvider {
 
 #[derive(Debug)]
 pub struct Electricity {
-    next_identifier: ElectricalElementIdentifier,
-    buses: FxHashMap<ElectricalBusType, ElectricalElementIdentifier>,
+    identifiers: ElectricalIdentifierProvider,
     potential: PotentialCollection,
     none_potential: RefCell<Potential>,
 }
 impl Electricity {
     pub fn new() -> Self {
         Self {
-            next_identifier: ElectricalElementIdentifier::first(),
-            buses: Default::default(),
+            identifiers: ElectricalIdentifierProvider::new(),
             potential: PotentialCollection::new(),
             none_potential: RefCell::new(Potential::none()),
         }
@@ -498,8 +498,8 @@ impl Electricity {
 
     /// Returns if the given electrical bus type is powered or not.
     fn bus_is_powered(&self, bus_type: ElectricalBusType) -> bool {
-        if let Some(identifier) = self.buses.get(&bus_type) {
-            self.potential.is_powered(*identifier)
+        if let Some(identifier) = self.identifiers.identifier_for_bus(bus_type) {
+            self.potential.is_powered(identifier)
         } else {
             false
         }
@@ -540,33 +540,28 @@ impl Electricity {
     }
 
     #[cfg(test)]
-    fn identifier_for(&self, bus_type: ElectricalBusType) -> Option<&ElectricalElementIdentifier> {
-        self.buses.get(&bus_type)
+    fn identifier_for(&self, bus_type: ElectricalBusType) -> Option<ElectricalElementIdentifier> {
+        self.identifiers.identifier_for_bus(bus_type)
     }
 }
 impl ElectricalElementIdentifierProvider for Electricity {
     fn next_electrical_identifier(&mut self) -> ElectricalElementIdentifier {
-        let identifier = self.next_identifier;
-        self.next_identifier = identifier.next();
-
-        identifier
+        self.identifiers.next_electrical_identifier()
     }
 
     fn next_electrical_identifier_for_bus(
         &mut self,
         bus_type: ElectricalBusType,
     ) -> ElectricalElementIdentifier {
-        let identifier = self.next_electrical_identifier();
-        self.buses.insert(bus_type, identifier);
-
-        identifier
+        self.identifiers
+            .next_electrical_identifier_for_bus(bus_type)
     }
 }
 impl ElectricalBuses for Electricity {
     fn potential_of(&'_ self, bus_type: ElectricalBusType) -> Ref<'_, Potential> {
-        if let Some(identifier) = self.buses.get(&bus_type) {
+        if let Some(identifier) = self.identifiers.identifier_for_bus(bus_type) {
             self.potential
-                .get(*identifier)
+                .get(identifier)
                 .unwrap_or_else(|| self.none_potential.borrow())
         } else {
             self.none_potential.borrow()
@@ -594,8 +589,8 @@ impl ConsumePower for Electricity {
     }
 
     fn consume_from_bus(&mut self, bus_type: ElectricalBusType, power: Power) {
-        if let Some(identifier) = self.buses.get(&bus_type) {
-            self.potential.consume_from(*identifier, power);
+        if let Some(identifier) = self.identifiers.identifier_for_bus(bus_type) {
+            self.potential.consume_from(identifier, power);
         }
     }
 }
@@ -751,7 +746,11 @@ impl Potential {
         self.origins.iter()
     }
 
-    fn merge(mut self, mut other: Potential) -> Self {
+    /// Merge algebra (±1 mV → union origins + min raw; else higher raw wins).
+    /// `pub(crate)` so the M3 compatibility facade can materialize legacy
+    /// potentials from the new engine's class state (see
+    /// [`crate::power::facade::materialize_potential`]).
+    pub(crate) fn merge(mut self, mut other: Potential) -> Self {
         // As a given simulation tick is not of infinitely small delta time. We need to give
         // "equality" some slack. This prevents continuously switching between potential
         // sources, such as the battery.
@@ -819,6 +818,23 @@ impl Potential {
 impl Default for Potential {
     fn default() -> Self {
         Self::none()
+    }
+}
+
+#[cfg(test)]
+impl Potential {
+    /// Test-only view of the origin set (used by the `power` differential
+    /// oracle; production code must use the queries above).
+    pub(crate) fn origins_vec(&self) -> Vec<PotentialOrigin> {
+        let mut origins: Vec<_> = self.origins.iter().copied().collect();
+        origins.sort_by_key(|o| format!("{o}"));
+        origins
+    }
+
+    /// Test-only raw voltage accessor (production code inside this module uses
+    /// [`Potential::raw`]).
+    pub(crate) fn raw_volts(&self) -> f64 {
+        self.raw.get::<volt>()
     }
 }
 
@@ -1778,7 +1794,7 @@ mod tests {
 
             assert!(
                 electricity.identifier_for(ElectricalBusType::DirectCurrentEssential)
-                    == Some(&identifier)
+                    == Some(identifier)
             );
         }
 

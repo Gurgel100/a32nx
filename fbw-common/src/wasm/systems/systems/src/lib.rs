@@ -26,6 +26,7 @@ pub mod overhead;
 pub mod payload;
 pub mod physics;
 pub mod pneumatic;
+pub mod power;
 pub mod shared;
 pub mod simulation;
 pub mod structural_flex;
