@@ -232,3 +232,379 @@ impl FuelTransfer for LoadAlleviationTransfer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuel::cpiom_f::TransferGalleryTankConnections;
+    use rustc_hash::FxHashMap;
+    use uom::ConstZero;
+
+    #[derive(Default)]
+    struct MockFuelQuantityProvider {
+        quantities: FxHashMap<A380FuelTankType, Mass>,
+    }
+    impl MockFuelQuantityProvider {
+        fn with_quantity(&mut self, tank: A380FuelTankType, quantity: Mass) -> &mut Self {
+            self.quantities.insert(tank, quantity);
+            self
+        }
+    }
+    impl FuelQuantityProvider for MockFuelQuantityProvider {
+        fn get_tank_quantity(&self, tank: A380FuelTankType) -> Mass {
+            *self.quantities.get(&tank).unwrap_or(&Mass::ZERO)
+        }
+
+        fn get_tank_capacity(&self, _tank: A380FuelTankType) -> Mass {
+            Mass::new::<pound>(10_000.)
+        }
+    }
+
+    #[test]
+    fn transfer_to_outer_tanks_inactive_on_ground() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::ZERO);
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            Some(Mass::new::<pound>(120_000.)), // Above threshold
+            None,
+            false, // Not in flight
+            false,
+            None,
+        );
+
+        assert!(!transfer.is_transfer_to_outer_tank_active());
+    }
+
+    #[test]
+    fn transfer_to_outer_tanks_inactive_below_threshold() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::ZERO);
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            Some(Mass::new::<pound>(110_000.)), // Below threshold
+            None,
+            true, // In flight
+            false,
+            None,
+        );
+
+        assert!(!transfer.is_transfer_to_outer_tank_active());
+    }
+
+    #[test]
+    fn transfer_to_outer_tanks_active_above_threshold_and_in_flight() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::ZERO);
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            Some(Mass::new::<pound>(111_000.)), // Above threshold
+            None,
+            true, // In flight
+            false,
+            None,
+        );
+
+        assert!(transfer.is_transfer_to_outer_tank_active());
+    }
+
+    #[test]
+    fn transfer_from_outer_tanks_inactive_without_fuel() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::ZERO);
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(20)),
+            true,
+            false,
+            Some(Length::new::<foot>(20_000.)),
+        );
+
+        assert!(!transfer.is_transfer_from_outer_tank_active());
+    }
+
+    #[test]
+    fn transfer_from_outer_tanks_active_when_time_to_destination_low() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::new::<pound>(10_000.));
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::new::<pound>(10_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(25)), // Below 28 minutes threshold
+            true,
+            false,
+            None,
+        );
+
+        assert!(transfer.is_transfer_from_outer_tank_active());
+    }
+
+    #[test]
+    fn transfer_from_outer_tanks_active_when_descending_after_high_altitude() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::new::<pound>(10_000.));
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::new::<pound>(10_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // First, reach high altitude
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(26_000.)), // Above 25,500 ft
+        );
+
+        // Then descend below 24,500 ft
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(24_000.)),
+        );
+
+        assert!(transfer.is_transfer_from_outer_tank_active());
+    }
+
+    #[test]
+    fn trim_tank_forward_transfer_inactive_when_empty() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::ZERO);
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(70)),
+            true,
+            false,
+            None,
+        );
+
+        assert!(!transfer.is_trim_tank_forward_transfer_active());
+    }
+
+    #[test]
+    fn trim_tank_forward_transfer_inactive_when_isolated() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::new::<pound>(5_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(70)),
+            true,
+            true, // Isolated
+            None,
+        );
+
+        assert!(!transfer.is_trim_tank_forward_transfer_active());
+    }
+
+    #[test]
+    fn trim_tank_forward_transfer_active_when_time_to_destination_low() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::new::<pound>(5_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(75)), // Below 78 minutes threshold
+            true,
+            false,
+            None,
+        );
+
+        assert!(transfer.is_trim_tank_forward_transfer_active());
+    }
+
+    #[test]
+    fn trim_tank_forward_transfer_active_when_descending_after_high_altitude() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::new::<pound>(5_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // First, reach high altitude
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(26_000.)), // Above 25,500 ft
+        );
+
+        // Then descend below 24,500 ft
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(24_000.)),
+        );
+
+        assert!(transfer.is_trim_tank_forward_transfer_active());
+    }
+
+    #[test]
+    fn set_gallery_modes_transfer_from_outer_to_feed_tanks() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::new::<pound>(10_000.));
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::new::<pound>(10_000.));
+        provider.with_quantity(A380FuelTankType::FeedOne, Mass::ZERO);
+
+        let mut connections = TransferGalleryTankConnections::default();
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // Activate transfer from outer tanks
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(25)),
+            true,
+            false,
+            None,
+        );
+
+        transfer.set_gallery_modes(&mut connections, &provider);
+
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::LeftOuter],
+            TankMode::Source
+        );
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::RightOuter],
+            TankMode::Source
+        );
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::FeedOne],
+            TankMode::Target
+        );
+    }
+
+    #[test]
+    fn set_gallery_modes_transfer_to_outer_from_inner_tanks() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::LeftOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::RightOuter, Mass::ZERO);
+        provider.with_quantity(A380FuelTankType::LeftInner, Mass::new::<pound>(5_000.));
+
+        let mut connections = TransferGalleryTankConnections::default();
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // Activate transfer to outer tanks
+        transfer.update(
+            &provider,
+            Some(Mass::new::<pound>(111_000.)),
+            None,
+            true,
+            false,
+            None,
+        );
+
+        transfer.set_gallery_modes(&mut connections, &provider);
+
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::LeftOuter],
+            TankMode::Target
+        );
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::RightOuter],
+            TankMode::Target
+        );
+        assert_eq!(
+            connections.forward_gallery[A380FuelTankType::LeftInner],
+            TankMode::Source
+        );
+    }
+
+    #[test]
+    fn set_gallery_modes_trim_tank_to_feed_tanks() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::new::<pound>(5_000.));
+        provider.with_quantity(A380FuelTankType::FeedOne, Mass::ZERO);
+
+        let mut connections = TransferGalleryTankConnections::default();
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // Activate trim tank forward transfer
+        transfer.update(
+            &provider,
+            None,
+            Some(Duration::from_mins(75)),
+            true,
+            false,
+            None,
+        );
+
+        transfer.set_gallery_modes(&mut connections, &provider);
+
+        assert_eq!(
+            connections.aft_gallery[A380FuelTankType::Trim],
+            TankMode::Source
+        );
+        assert_eq!(
+            connections.aft_gallery[A380FuelTankType::FeedOne],
+            TankMode::Target
+        );
+    }
+
+    #[test]
+    fn max_altitude_reset_when_not_in_flight() {
+        let mut provider = MockFuelQuantityProvider::default();
+        provider.with_quantity(A380FuelTankType::Trim, Mass::new::<pound>(5_000.));
+
+        let mut transfer = LoadAlleviationTransfer::default();
+
+        // Reach high altitude while in flight
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(30_000.)),
+        );
+
+        // Go on ground - max altitude should reset
+        transfer.update(&provider, None, None, false, false, None);
+
+        // Verify max altitude was reset by checking that we need to reach high altitude again
+        // to trigger trim tank transfer via altitude condition
+        transfer.update(
+            &provider,
+            None,
+            None,
+            true,
+            false,
+            Some(Length::new::<foot>(24_000.)),
+        );
+
+        // Should not be active because max altitude was reset
+        assert!(!transfer.is_trim_tank_forward_transfer_active());
+    }
+}
